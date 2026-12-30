@@ -1,13 +1,14 @@
 import streamlit as st
 import pandas as pd
-import numpy as np
 import sqlite3
-import json
+import io
+import os
+
 from datetime import date, datetime
-from io import BytesIO
+from pathlib import Path
 
 # ==========================================
-# 1. KONFIGURASI APLIKASI
+# KONFIGURASI APLIKASI
 # ==========================================
 
 st.set_page_config(
@@ -16,650 +17,623 @@ st.set_page_config(
     layout="wide"
 )
 
-DB = "monitoring.db"
+DB_PATH = "monitoring.db"
 
-ROOMS = [
-    "Laboratorium 1",
-    "Laboratorium 2",
-    "Laboratorium 3",
-    "Laboratorium 4"
-]
 
 # ==========================================
-# 2. DATABASE
+# DATABASE
 # ==========================================
 
-def koneksi():
-    return sqlite3.connect(DB)
+def get_conn():
 
-def buat_database():
+    conn = sqlite3.connect(DB_PATH)
 
-    with koneksi() as conn:
-
-        conn.execute("""
-        CREATE TABLE IF NOT EXISTS kalibrasi (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nomor_alat TEXT,
-            nomor_sertifikat TEXT,
-            tanggal_kalibrasi TEXT,
-            suhu TEXT,
-            rh TEXT
-        )
-        """)
-
-        conn.execute("""
-        CREATE TABLE IF NOT EXISTS monitoring (
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS readings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             tanggal TEXT,
             waktu TEXT,
             personil TEXT,
             ruangan TEXT,
-            periode TEXT,
-            suhu_uut REAL,
-            koreksi_suhu REAL,
-            suhu_koreksi REAL,
-            rh_uut REAL,
-            koreksi_rh REAL,
-            rh_koreksi REAL,
-            kebersihan TEXT,
-            catatan TEXT,
-            id_kalibrasi INTEGER
+            suhu REAL,
+            rh REAL,
+            catatan TEXT
         )
-        """)
+    """)
 
-        conn.commit()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS calibration_sets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nama TEXT,
+            nomor_alat TEXT,
+            tanggal_kalibrasi TEXT
+        )
+    """)
 
-buat_database()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS correction_points (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            set_id INTEGER,
+            parameter TEXT,
+            nilai_terbaca REAL,
+            koreksi REAL
+        )
+    """)
+
+    conn.commit()
+
+    return conn
+
+
+conn = get_conn()
+
 
 # ==========================================
-# 3. FUNGSI INTERPOLASI LINEAR
+# FUNGSI INTERPOLASI
 # ==========================================
 
-def interpolasi(nilai, data):
+def interpolasi(nilai, titik):
 
-    data = sorted(
-        data,
-        key=lambda x: float(x["UUT"])
-    )
+    titik = sorted(titik, key=lambda x: x[0])
 
-    x = np.array(
-        [float(d["UUT"]) for d in data]
-    )
-
-    y = np.array(
-        [float(d["Koreksi"]) for d in data]
-    )
-
-    # Tidak melakukan ekstrapolasi
-
-    if nilai < x.min() or nilai > x.max():
+    if len(titik) < 2:
         return None
 
-    return float(np.interp(nilai, x, y))
+    if nilai < titik[0][0] or nilai > titik[-1][0]:
+        return None
+
+    for i in range(len(titik)-1):
+
+        x1, y1 = titik[i]
+        x2, y2 = titik[i+1]
+
+        if x1 <= nilai <= x2:
+
+            koreksi = y1 + (
+                (nilai-x1)/(x2-x1)
+            ) * (y2-y1)
+
+            return koreksi
+
+    return None
 
 
 # ==========================================
-# 4. MEMBACA FILE KALIBRASI
+# JUDUL APLIKASI
 # ==========================================
 
-def baca_kalibrasi(file):
+st.title("🌡️ MONITORING SUHU DAN KELEMBAPAN")
 
-    if file.name.endswith(".csv"):
-        df = pd.read_csv(file)
-    else:
-        df = pd.read_excel(file)
+st.caption(
+    "Sistem Monitoring Suhu dan Relative Humidity (RH)"
+)
 
-    df.columns = df.columns.str.strip().str.lower()
-
-    if not {"uut", "koreksi"}.issubset(df.columns):
-        raise ValueError(
-            "Kolom file harus bernama UUT dan Koreksi."
-        )
-
-    df = df[["uut", "koreksi"]].copy()
-
-    df.columns = ["UUT", "Koreksi"]
-
-    df["UUT"] = pd.to_numeric(
-        df["UUT"], errors="coerce"
-    )
-
-    df["Koreksi"] = pd.to_numeric(
-        df["Koreksi"], errors="coerce"
-    )
-
-    df = df.dropna().sort_values("UUT")
-
-    if len(df) < 2:
-        raise ValueError("Minimal dua titik kalibrasi.")
-
-    if df["UUT"].duplicated().any():
-        raise ValueError("Terdapat titik UUT duplikat.")
-
-    return df.to_dict("records")
-
-
-# ==========================================
-# 5. SIDEBAR
-# ==========================================
-
-st.sidebar.title("🌡️ MONITORING")
+st.sidebar.title("MENU UTAMA")
 
 menu = st.sidebar.radio(
-    "MENU UTAMA",
+    "Pilih Menu",
     [
         "Input Monitoring",
-        "Data Kalibrasi",
-        "Rekap Monitoring"
+        "Pengolahan Data"
     ]
 )
 
-st.title("MONITORING SUHU DAN KELEMBAPAN")
-st.caption(
-    "Sistem pengolahan data monitoring "
-    "menggunakan koreksi hasil kalibrasi"
-)
 
 # ==========================================
-# 6. MENU DATA KALIBRASI
+# MENU 1: INPUT MONITORING
 # ==========================================
 
-if menu == "Data Kalibrasi":
+if menu == "Input Monitoring":
 
-    st.header("DATA KALIBRASI TERMOHIGRO")
+    st.header("Form Monitoring Suhu dan RH")
 
-    with st.form("form_kalibrasi"):
+    with st.form("form_monitoring"):
 
-        nomor_alat = st.text_input(
-            "Nomor Identitas Termohigro"
-        )
+        col1, col2 = st.columns(2)
 
-        nomor_sertifikat = st.text_input(
-            "Nomor Sertifikat Kalibrasi"
-        )
+        with col1:
 
-        tanggal_kalibrasi = st.date_input(
-            "Tanggal Kalibrasi"
-        )
+            tanggal = st.date_input(
+                "Tanggal Monitoring",
+                date.today()
+            )
 
-        st.subheader("Kalibrasi Suhu")
+            waktu = st.time_input(
+                "Waktu Monitoring"
+            )
 
-        file_suhu = st.file_uploader(
-            "Upload data suhu",
-            type=["xlsx", "csv"]
-        )
+            personil = st.text_input(
+                "Nama Personil"
+            )
 
-        st.subheader("Kalibrasi RH")
+        with col2:
 
-        file_rh = st.file_uploader(
-            "Upload data kelembapan",
-            type=["xlsx", "csv"]
+            ruangan = st.text_input(
+                "Nama Ruangan"
+            )
+
+            suhu = st.number_input(
+                "Suhu (°C)",
+                value=25.0,
+                format="%.2f"
+            )
+
+            rh = st.number_input(
+                "Kelembapan RH (%)",
+                min_value=0.0,
+                max_value=100.0,
+                value=50.0,
+                format="%.2f"
+            )
+
+        catatan = st.text_area(
+            "Catatan"
         )
 
         simpan = st.form_submit_button(
-            "Simpan Data Kalibrasi"
+            "SIMPAN DATA",
+            use_container_width=True
         )
 
     if simpan:
 
-        try:
+        if not personil.strip() or not ruangan.strip():
 
-            if not nomor_alat or not nomor_sertifikat:
-                raise ValueError(
-                    "Nomor alat dan sertifikat wajib diisi."
-                )
+            st.error(
+                "Nama personil dan ruangan wajib diisi."
+            )
 
-            if file_suhu is None or file_rh is None:
-                raise ValueError(
-                    "Upload file suhu dan RH terlebih dahulu."
-                )
+        else:
 
-            data_suhu = baca_kalibrasi(file_suhu)
-            data_rh = baca_kalibrasi(file_rh)
+            conn.execute("""
+                INSERT INTO readings
+                (tanggal, waktu, personil, ruangan,
+                 suhu, rh, catatan)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                str(tanggal),
+                str(waktu),
+                personil,
+                ruangan,
+                suhu,
+                rh,
+                catatan
+            ))
 
-            with koneksi() as conn:
-
-                conn.execute("""
-                INSERT INTO kalibrasi
-                (nomor_alat, nomor_sertifikat,
-                 tanggal_kalibrasi, suhu, rh)
-                VALUES (?, ?, ?, ?, ?)
-                """, (
-                    nomor_alat,
-                    nomor_sertifikat,
-                    str(tanggal_kalibrasi),
-                    json.dumps(data_suhu),
-                    json.dumps(data_rh)
-                ))
-
-                conn.commit()
+            conn.commit()
 
             st.success(
-                "Data kalibrasi berhasil disimpan!"
+                "Data monitoring berhasil disimpan!"
             )
 
-        except Exception as e:
 
-            st.error(str(e))
+    # MENAMPILKAN DATA
 
-    # Riwayat kalibrasi
+    st.subheader("Data Monitoring Terbaru")
 
-    st.subheader("Riwayat Kalibrasi")
+    data = pd.read_sql_query(
+        "SELECT * FROM readings ORDER BY tanggal DESC",
+        conn
+    )
 
-    with koneksi() as conn:
+    st.dataframe(
+        data,
+        use_container_width=True,
+        hide_index=True
+    )
 
-        riwayat = pd.read_sql_query(
-            "SELECT * FROM kalibrasi",
-            conn
-        )
-
-    if not riwayat.empty:
-
-        tampil = riwayat.drop(
-            columns=["suhu", "rh"]
-        )
-
-        st.dataframe(
-            tampil,
-            use_container_width=True
-        )
 
 # ==========================================
-# 7. MENU INPUT MONITORING
+# MENU 2: PENGOLAHAN DATA
 # ==========================================
 
-elif menu == "Input Monitoring":
+elif menu == "Pengolahan Data":
 
-    st.header("FORM INPUT MONITORING")
+    st.header("Pengolahan Data Monitoring")
 
-    with koneksi() as conn:
+    # PROTEKSI PASSWORD
 
-        daftar = pd.read_sql_query(
-            "SELECT * FROM kalibrasi ORDER BY id DESC",
-            conn
+    if "akses" not in st.session_state:
+
+        st.session_state.akses = False
+
+    if not st.session_state.akses:
+
+        password = st.text_input(
+            "Masukkan Kode Akses",
+            type="password"
         )
 
-    if daftar.empty:
+        if st.button("LOGIN"):
 
-        st.warning(
-            "Silakan masukkan data kalibrasi terlebih dahulu."
-        )
+            try:
+                kode = st.secrets["ADMIN_CODE"]
 
-    else:
+            except Exception:
+                kode = os.environ.get("ADMIN_CODE", "")
 
-        daftar["pilihan"] = (
-            daftar["nomor_alat"]
-            + " | "
-            + daftar["nomor_sertifikat"]
-            + " | "
-            + daftar["tanggal_kalibrasi"]
-        )
+            if kode and password == kode:
 
-        pilihan = st.selectbox(
-            "Pilih Termohigro",
-            daftar["pilihan"].tolist()
-        )
+                st.session_state.akses = True
 
-        id_kal = int(
-            daftar.loc[
-                daftar["pilihan"] == pilihan,
-                "id"
-            ].iloc[0]
-        )
+                st.rerun()
 
-        kal = daftar[
-            daftar["id"] == id_kal
-        ].iloc[0]
-
-        data_suhu = json.loads(kal["suhu"])
-        data_rh = json.loads(kal["rh"])
-
-        st.info(
-            f"Sertifikat yang digunakan: "
-            f"{kal['nomor_sertifikat']}"
-        )
-
-        with st.form("form_monitoring"):
-
-            st.subheader("Identitas Monitoring")
-
-            tanggal = st.date_input(
-                "Tanggal Monitoring",
-                value=date.today()
-            )
-
-            personil = st.text_input(
-                "Personil"
-            )
-
-            ruangan = st.selectbox(
-                "Ruangan",
-                ROOMS
-            )
-
-            periode = st.radio(
-                "Periode",
-                ["Pagi (09:00)", "Sore (15:00)"],
-                horizontal=True
-            )
-
-            st.divider()
-
-            st.subheader("Pengamatan Suhu")
-
-            suhu = st.number_input(
-                "Suhu (°C)",
-                min_value=-50.0,
-                max_value=100.0,
-                value=23.0,
-                step=0.1
-            )
-
-            st.subheader("Pengamatan Kelembapan")
-
-            rh = st.number_input(
-                "Kelembapan (%RH)",
-                min_value=0.0,
-                max_value=100.0,
-                value=50.0,
-                step=0.1
-            )
-
-            kebersihan = st.selectbox(
-                "Kebersihan Ruangan",
-                ["Bersih", "Tidak Bersih"]
-            )
-
-            catatan = st.text_area(
-                "Catatan"
-            )
-
-            submit = st.form_submit_button(
-                "SIMPAN MONITORING",
-                type="primary"
-            )
-
-        if submit:
-
-            if not personil.strip():
+            else:
 
                 st.error(
-                    "Nama personil harus diisi."
+                    "Kode akses salah atau belum dikonfigurasi."
+                )
+
+        st.stop()
+
+
+    if st.button("LOGOUT"):
+
+        st.session_state.akses = False
+
+        st.rerun()
+
+
+    tab1, tab2 = st.tabs([
+        "Input Koreksi Kalibrasi",
+        "Rekap Bulanan"
+    ])
+
+
+    # ======================================
+    # INPUT KOREKSI KALIBRASI
+    # ======================================
+
+    with tab1:
+
+        st.subheader(
+            "Input Nilai Koreksi Thermohygrometer"
+        )
+
+        nama = st.text_input(
+            "Nama Set Kalibrasi"
+        )
+
+        nomor = st.text_input(
+            "Nomor Alat / Serial Number"
+        )
+
+        tanggal_kal = st.date_input(
+            "Tanggal Kalibrasi",
+            key="tanggal_kalibrasi"
+        )
+
+        st.markdown("### Koreksi Suhu")
+
+        suhu_df = st.data_editor(
+
+            pd.DataFrame({
+
+                "Nilai Terbaca (°C)": [
+                    20.0, 25.0, 30.0
+                ],
+
+                "Koreksi (°C)": [
+                    0.0, 0.0, 0.0
+                ]
+
+            }),
+
+            num_rows="dynamic",
+
+            use_container_width=True,
+
+            key="suhu_editor"
+
+        )
+
+
+        st.markdown("### Koreksi Kelembapan RH")
+
+        rh_df = st.data_editor(
+
+            pd.DataFrame({
+
+                "Nilai Terbaca (%RH)": [
+                    30.0, 50.0, 70.0
+                ],
+
+                "Koreksi (%RH)": [
+                    0.0, 0.0, 0.0
+                ]
+
+            }),
+
+            num_rows="dynamic",
+
+            use_container_width=True,
+
+            key="rh_editor"
+
+        )
+
+
+        if st.button("SIMPAN KOREKSI"):
+
+            if not nama.strip():
+
+                st.error(
+                    "Nama set kalibrasi wajib diisi."
+                )
+
+            elif (
+                suhu_df.dropna().shape[0] < 2
+                or rh_df.dropna().shape[0] < 2
+            ):
+
+                st.error(
+                    "Minimal 2 titik koreksi untuk setiap parameter."
+                )
+
+            elif (
+                suhu_df["Nilai Terbaca (°C)"].dropna().duplicated().any()
+                or rh_df["Nilai Terbaca (%RH)"].dropna().duplicated().any()
+            ):
+
+                st.error(
+                    "Nilai terbaca tidak boleh duplikat."
                 )
 
             else:
 
-                koreksi_suhu = interpolasi(
-                    suhu,
-                    data_suhu
+                cursor = conn.execute("""
+
+                    INSERT INTO calibration_sets
+                    (nama, nomor_alat, tanggal_kalibrasi)
+
+                    VALUES (?, ?, ?)
+
+                """, (
+                    nama,
+                    nomor,
+                    str(tanggal_kal)
+                ))
+
+                set_id = cursor.lastrowid
+
+
+                for _, row in suhu_df.dropna().iterrows():
+
+                    conn.execute("""
+
+                        INSERT INTO correction_points
+                        (set_id, parameter, nilai_terbaca, koreksi)
+
+                        VALUES (?, ?, ?, ?)
+
+                    """, (
+                        set_id,
+                        "Suhu",
+                        float(row["Nilai Terbaca (°C)"]),
+                        float(row["Koreksi (°C)"])
+                    ))
+
+
+                for _, row in rh_df.dropna().iterrows():
+
+                    conn.execute("""
+
+                        INSERT INTO correction_points
+                        (set_id, parameter, nilai_terbaca, koreksi)
+
+                        VALUES (?, ?, ?, ?)
+
+                    """, (
+                        set_id,
+                        "RH",
+                        float(row["Nilai Terbaca (%RH)"]),
+                        float(row["Koreksi (%RH)"])
+                    ))
+
+
+                conn.commit()
+
+                st.success(
+                    "Data koreksi berhasil disimpan!"
                 )
 
-                koreksi_rh = interpolasi(
-                    rh,
-                    data_rh
+
+    # ======================================
+    # REKAP BULANAN
+    # ======================================
+
+    with tab2:
+
+        st.subheader(
+            "Rekapitulasi Monitoring Bulanan"
+        )
+
+        data = pd.read_sql_query(
+            "SELECT * FROM readings",
+            conn
+        )
+
+        kalibrasi = pd.read_sql_query(
+            "SELECT * FROM calibration_sets",
+            conn
+        )
+
+        if data.empty:
+
+            st.warning(
+                "Belum terdapat data monitoring."
+            )
+
+        elif kalibrasi.empty:
+
+            st.warning(
+                "Belum ada data koreksi kalibrasi."
+            )
+
+        else:
+
+            data["tanggal"] = pd.to_datetime(
+                data["tanggal"]
+            )
+
+            data["bulan"] = data["tanggal"].dt.strftime(
+                "%Y-%m"
+            )
+
+            bulan = st.selectbox(
+                "Pilih Bulan",
+                sorted(data["bulan"].unique(), reverse=True)
+            )
+
+            pilihan = st.selectbox(
+                "Pilih Set Kalibrasi",
+                kalibrasi["id"].tolist(),
+                format_func=lambda x: kalibrasi.loc[
+                    kalibrasi["id"] == x, "nama"
+                ].iloc[0]
+            )
+
+
+            hasil = data[
+                data["bulan"] == bulan
+            ].copy()
+
+
+            # AMBIL TITIK KOREKSI
+
+            def ambil_titik(parameter):
+
+                titik = conn.execute("""
+
+                    SELECT nilai_terbaca, koreksi
+
+                    FROM correction_points
+
+                    WHERE set_id = ? AND parameter = ?
+
+                    ORDER BY nilai_terbaca
+
+                """, (
+                    int(pilihan),
+                    parameter
+                )).fetchall()
+
+                return [
+                    (float(x), float(y))
+                    for x, y in titik
+                ]
+
+
+            titik_suhu = ambil_titik("Suhu")
+
+            titik_rh = ambil_titik("RH")
+
+
+            # INTERPOLASI
+
+            hasil["Koreksi Suhu"] = hasil["suhu"].apply(
+                lambda x: interpolasi(x, titik_suhu)
+            )
+
+            hasil["Suhu Terkoreksi"] = (
+                hasil["suhu"] + hasil["Koreksi Suhu"]
+            )
+
+            hasil["Koreksi RH"] = hasil["rh"].apply(
+                lambda x: interpolasi(x, titik_rh)
+            )
+
+            hasil["RH Terkoreksi"] = (
+                hasil["rh"] + hasil["Koreksi RH"]
+            )
+
+
+            st.dataframe(
+                hasil,
+                use_container_width=True,
+                hide_index=True
+            )
+
+
+            # STATISTIK
+
+            suhu_valid = hasil[
+                "Suhu Terkoreksi"
+            ].dropna()
+
+            rh_valid = hasil[
+                "RH Terkoreksi"
+            ].dropna()
+
+
+            c1, c2, c3 = st.columns(3)
+
+            c1.metric(
+                "Rata-rata Suhu",
+                f"{suhu_valid.mean():.2f} °C"
+                if len(suhu_valid) else "—"
+            )
+
+            c2.metric(
+                "Rata-rata RH",
+                f"{rh_valid.mean():.2f} %"
+                if len(rh_valid) else "—"
+            )
+
+            c3.metric(
+                "Jumlah Monitoring",
+                len(hasil)
+            )
+
+
+            # GRAFIK
+
+            st.subheader(
+                "Grafik Suhu Terkoreksi"
+            )
+
+            st.line_chart(
+                hasil.set_index("tanggal")[
+                    "Suhu Terkoreksi"
+                ]
+            )
+
+
+            st.subheader(
+                "Grafik RH Terkoreksi"
+            )
+
+            st.line_chart(
+                hasil.set_index("tanggal")[
+                    "RH Terkoreksi"
+                ]
+            )
+
+
+            # EXPORT EXCEL
+
+            output = io.BytesIO()
+
+            with pd.ExcelWriter(
+                output,
+                engine="openpyxl"
+            ) as writer:
+
+                hasil.to_excel(
+                    writer,
+                    index=False,
+                    sheet_name="Rekap Monitoring"
                 )
 
-                if koreksi_suhu is None:
 
-                    st.error(
-                        "Suhu berada di luar rentang kalibrasi."
-                    )
+            st.download_button(
 
-                elif koreksi_rh is None:
+                "DOWNLOAD REKAP EXCEL",
 
-                    st.error(
-                        "RH berada di luar rentang kalibrasi."
-                    )
+                data=output.getvalue(),
 
-                else:
+                file_name=f"Rekap_Monitoring_{bulan}.xlsx",
 
-                    suhu_hasil = suhu + koreksi_suhu
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
-                    rh_hasil = rh + koreksi_rh
-
-                    waktu = (
-                        "09:00"
-                        if periode == "Pagi (09:00)"
-                        else "15:00"
-                    )
-
-                    with koneksi() as conn:
-
-                        conn.execute("""
-                        INSERT INTO monitoring (
-                            tanggal, waktu, personil,
-                            ruangan, periode,
-                            suhu_uut, koreksi_suhu,
-                            suhu_koreksi,
-                            rh_uut, koreksi_rh,
-                            rh_koreksi,
-                            kebersihan, catatan,
-                            id_kalibrasi
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, (
-                            str(tanggal),
-                            waktu,
-                            personil,
-                            ruangan,
-                            periode,
-                            suhu,
-                            koreksi_suhu,
-                            suhu_hasil,
-                            rh,
-                            koreksi_rh,
-                            rh_hasil,
-                            kebersihan,
-                            catatan,
-                            id_kal
-                        ))
-
-                        conn.commit()
-
-                    st.success(
-                        "Data monitoring berhasil disimpan!"
-                    )
-
-                    col1, col2 = st.columns(2)
-
-                    col1.metric(
-                        "Suhu Terkoreksi",
-                        f"{suhu_hasil:.2f} °C",
-                        f"{koreksi_suhu:+.2f} °C"
-                    )
-
-                    col2.metric(
-                        "RH Terkoreksi",
-                        f"{rh_hasil:.2f} %RH",
-                        f"{koreksi_rh:+.2f} %RH"
-                    )
-
-# ==========================================
-# 8. MENU REKAP MONITORING
-# ==========================================
-
-elif menu == "Rekap Monitoring":
-
-    st.header("REKAP MONITORING")
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-
-        bulan = st.selectbox(
-            "Pilih Bulan",
-            list(range(1, 13)),
-            format_func=lambda x: [
-                "Januari", "Februari", "Maret",
-                "April", "Mei", "Juni",
-                "Juli", "Agustus", "September",
-                "Oktober", "November", "Desember"
-            ][x-1],
-            index=date.today().month-1
-        )
-
-    with col2:
-
-        tahun = st.number_input(
-            "Tahun",
-            min_value=2000,
-            max_value=2100,
-            value=date.today().year
-        )
-
-    awal = date(int(tahun), int(bulan), 1)
-
-    if bulan == 12:
-
-        akhir = date(int(tahun)+1, 1, 1)
-
-    else:
-
-        akhir = date(int(tahun), int(bulan)+1, 1)
-
-    akhir = date.fromordinal(
-        akhir.toordinal()-1
-    )
-
-    with koneksi() as conn:
-
-        df = pd.read_sql_query("""
-        SELECT
-            m.*,
-            k.nomor_sertifikat,
-            k.nomor_alat
-        FROM monitoring m
-        LEFT JOIN kalibrasi k
-        ON m.id_kalibrasi = k.id
-        WHERE m.tanggal BETWEEN ? AND ?
-        ORDER BY m.tanggal, m.waktu
-        """, conn, params=(str(awal), str(akhir)))
-
-    if df.empty:
-
-        st.warning(
-            "Belum ada data monitoring pada bulan ini."
-        )
-
-    else:
-
-        st.subheader("Ringkasan Bulanan")
-
-        c1, c2, c3 = st.columns(3)
-
-        c1.metric(
-            "Jumlah Monitoring",
-            len(df)
-        )
-
-        c2.metric(
-            "Rata-rata Suhu",
-            f"{df['suhu_koreksi'].mean():.2f} °C"
-        )
-
-        c3.metric(
-            "Rata-rata RH",
-            f"{df['rh_koreksi'].mean():.2f} %RH"
-        )
-
-        st.subheader("Data Monitoring")
-
-        st.dataframe(
-            df,
-            use_container_width=True
-        )
-
-        # Pengelompokan minggu ISO
-
-        df["tanggal"] = pd.to_datetime(
-            df["tanggal"]
-        )
-
-        iso = df["tanggal"].dt.isocalendar()
-
-        df["Minggu"] = (
-            iso["year"].astype(str)
-            + "-W"
-            + iso["week"].astype(str).str.zfill(2)
-        )
-
-        rekap = df.groupby("Minggu").agg(
-
-            Jumlah_Data=("id", "count"),
-
-            Suhu_Min=("suhu_koreksi", "min"),
-
-            Suhu_Max=("suhu_koreksi", "max"),
-
-            Suhu_Rata=("suhu_koreksi", "mean"),
-
-            RH_Min=("rh_koreksi", "min"),
-
-            RH_Max=("rh_koreksi", "max"),
-
-            RH_Rata=("rh_koreksi", "mean")
-
-        ).reset_index()
-
-        st.subheader("Rekap Mingguan")
-
-        st.dataframe(
-            rekap,
-            use_container_width=True
-        )
-
-        # Grafik
-
-        st.subheader("Grafik Suhu")
-
-        grafik_suhu = df.set_index(
-            "tanggal"
-        )[["suhu_koreksi"]]
-
-        st.line_chart(grafik_suhu)
-
-        st.subheader("Grafik RH")
-
-        grafik_rh = df.set_index(
-            "tanggal"
-        )[["rh_koreksi"]]
-
-        st.line_chart(grafik_rh)
-
-        # Export Excel
-
-        output = BytesIO()
-
-        with pd.ExcelWriter(
-            output,
-            engine="openpyxl"
-        ) as writer:
-
-            df.to_excel(
-                writer,
-                sheet_name="Data Monitoring",
-                index=False
             )
-
-            rekap.to_excel(
-                writer,
-                sheet_name="Rekap Mingguan",
-                index=False
-            )
-
-        st.download_button(
-            label="DOWNLOAD REKAP EXCEL",
-            data=output.getvalue(),
-            file_name=f"Monitoring_{bulan}_{tahun}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        )
-
-# ==========================================
-# SELESAI
-# ==========================================
-
-st.sidebar.divider()
-
-st.sidebar.caption(
-    "Monitoring Suhu dan Kelembapan"
-)
